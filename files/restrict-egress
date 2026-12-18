@@ -77,7 +77,7 @@ import syslog
 import tempfile
 import time
 
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 
 INSTALL_PATH = "/usr/local/bin/restrict-egress"
 DEFAULT_CONF = "/etc/restrict-egress.conf"
@@ -833,21 +833,55 @@ def detect_uplinks():
     return sorted(devs)
 
 
+def hosts_file_ipv4(name, path="/etc/hosts"):
+    """IPv4 addresses the hosts file lists for name, in file order, matched
+    the way glibc's files backend does for an IPv4 lookup: literal,
+    case-insensitive names; an IPv4-mapped IPv6 address yields its IPv4
+    address, and ::1 yields 127.0.0.1."""
+    found = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split("#", 1)[0].split()
+                if len(parts) < 2 or name not in (p.lower() for p in parts[1:]):
+                    continue
+                try:
+                    addr = ipaddress.ip_address(parts[0])
+                except ValueError:
+                    continue
+                if addr.version == 6:
+                    addr = addr.ipv4_mapped or (ipaddress.ip_address("127.0.0.1")
+                                                if addr == ipaddress.ip_address("::1") else None)
+                if addr is not None and str(addr) not in found:
+                    found.append(str(addr))
+    except OSError:
+        pass
+    return found
+
+
 def resolve_domains(domains):
     """(name, port) pairs -> (union set of (ip, port), failed names,
-    provenance list of (name, ip, port)); resolution follows nsswitch.
-    Provenance is kept per name so a CDN IP shared by two allowlisted
-    domains is attributed to both, and status can show which name put
-    each IP in the set."""
+    provenance list of (name, ip, port)). Provenance is kept per name so a
+    CDN IP shared by two allowlisted domains is attributed to both, and
+    status can show which name put each IP in the set.
+
+    A name the hosts file lists resolves from there, as it would through
+    nsswitch's 'files' source. Every other name is looked up as an absolute
+    name (trailing dot), because a relative lookup that fails is retried
+    with the resolver's search domains appended, and a wildcard record in a
+    search zone would then put an unrelated address in the allow set under
+    the configured name. glibc's hosts-file lookup does not match a name
+    with a trailing dot (verified 2026-12-17), hence the two paths."""
     elements, failed, provenance = set(), [], []
     for name, port in domains:
-        try:
-            answers = set()
-            for info in socket.getaddrinfo(name, port, socket.AF_INET, socket.SOCK_STREAM):
-                answers.add((info[4][0], port))
-        except OSError:
-            failed.append(name)
-            continue
+        answers = {(ip, port) for ip in hosts_file_ipv4(name)}
+        if not answers:
+            try:
+                for info in socket.getaddrinfo(name + ".", port, socket.AF_INET, socket.SOCK_STREAM):
+                    answers.add((info[4][0], port))
+            except OSError:
+                failed.append(name)
+                continue
         for ip, p in sorted(answers):
             elements.add((ip, p))
             provenance.append((name, ip, p))
@@ -1392,15 +1426,20 @@ def do_reload(conf_path, no_allowlist):
     # so dnsmasq never answers into a missing set.
     if mode == "local":
         apply_local_resolver(cfg, choice, first_enable=not local_resolver_installed(), prior=prior)
-        if choice_changed(prior, choice) and choice["upstreams"]:
+        if choice["upstreams"] and (choice_changed(prior, choice)
+                                    or (choice["coupled"] and not failed)):
+            # Look the names up again now that the final table and resolver
+            # are in place, past resolved's cache. When the upstream choice
+            # changed, the lookups above went through the previous resolver
+            # path, which may be the one that just stopped working (public DNS
+            # newly blocked, say). When it didn't, they still went into sets
+            # this reload has just replaced, so the coupled sets would stay
+            # empty until the next refresh; that pass runs only when every name
+            # resolved above, so a slow DNS never doubles the reload's time.
             # Skipped with no upstream at all (early boot, before the network
-            # is up): nothing new to resolve through, and the boot unit's
-            # timeout is short. The lookups above went through the previous
-            # resolver path, which
-            # may be the one that just stopped working (public DNS newly
-            # blocked, say). Look the names up again through the new path and
-            # add what it finds, so the allow set is not left empty until the
-            # next refresh.
+            # is up): nothing to resolve through, and the boot unit's timeout
+            # is short.
+            resolvectl("flush-caches")
             more, failed, more_prov = resolve_domains(cfg.domains)
             renew_elements(more)
             elements |= more
