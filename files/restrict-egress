@@ -23,6 +23,11 @@
 #     uplink's DHCP servers as fallback, so a dead dnsmasq degrades to the
 #     sampling mode below, never to an outage). Deterministic: a client can never
 #     hold an IP the kernel will drop. /etc/resolv.conf itself is never edited.
+#     dnsmasq forwards to the network's DNS servers when they answer its EDNS
+#     queries cleanly. Some NAT DNS proxies (VMware's, for one) return a
+#     malformed reply to EDNS, which leaves dnsmasq with no addresses to insert;
+#     then dnsmasq forwards to public DNS (1.1.1.1, 8.8.8.8) if those answer,
+#     and resolved keeps the network's DNS servers as its last fallback.
 #   - Everywhere else (containers, no resolved, `resolver = sampling`) the tool
 #     samples: it resolves each name at boot, on network-up, and every refresh,
 #     and keeps each answer for `timeout`. Sampling misses when a load balancer
@@ -65,13 +70,14 @@ import re
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import syslog
 import tempfile
 import time
 
-VERSION = "0.10.1"
+VERSION = "0.11.0"
 
 INSTALL_PATH = "/usr/local/bin/restrict-egress"
 DEFAULT_CONF = "/etc/restrict-egress.conf"
@@ -96,6 +102,12 @@ UPSTREAM_FILE = RESOLVER_DIR + "/upstream.conf"      # dnsmasq servers-file
 RESOLVED_DROPIN = "/etc/systemd/resolved.conf.d/restrict-egress.conf"
 LOCAL_DNS_ADDR = "127.0.0.1"
 LOCAL_DNS_PORT = 5354          # off 53, so fakedns/INetSim/resolved keep their binds
+PUBLIC_DNS = ("1.1.1.1", "8.8.8.8")   # dnsmasq's upstream when the network's DNS mangles EDNS
+PROBE_TIMEOUT_S = 2.0          # per query
+PROBE_BUDGET_S = 8.0           # per probe round (network servers, then public), under the units' timeouts
+PROBE_MAX_SERVERS = 3          # network DNS servers probed; later ones are not used by dnsmasq
+PROBE_MAX_NAMES = 3            # allowlisted names tried until one has an address
+PROBE_EDNS_SIZE = 1232         # dnsmasq's default edns-packet-max, so the probe asks what dnsmasq asks
 
 # Subprocesses never inherit the caller's PATH: this tool runs as root.
 SAFE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
@@ -321,13 +333,11 @@ def resolver_mode(cfg, container=False):
     return "sampling"
 
 
-def discover_upstreams(cfg, uplinks):
-    """Servers the local dnsmasq forwards to: the config's `upstream` list, else
-    the uplinks' DNS servers as systemd-resolved knows them (DHCP), else every
-    non-loopback server in resolved's compiled resolv.conf. Loopback is always
-    dropped: forwarding to resolved would loop straight back to dnsmasq."""
-    if cfg.upstream:
-        return list(cfg.upstream)
+def network_dns(uplinks):
+    """The network's own DNS servers: the uplinks' servers as systemd-resolved
+    knows them (DHCP), else every non-loopback server in resolved's compiled
+    resolv.conf. Loopback is always dropped: forwarding to resolved would loop
+    straight back to dnsmasq."""
     found = []
 
     def keep(text):
@@ -364,6 +374,195 @@ def discover_upstreams(cfg, uplinks):
         except OSError:
             pass
     return found
+
+
+def _split_server(server):
+    """'IP' or 'IP:PORT' (resolved's spelling) -> (ip, port)."""
+    host, _, port = server.partition(":")
+    return host, int(port) if port else 53
+
+
+def _skip_dns_name(msg, off):
+    """Offset just past the (possibly compressed) name at off; ValueError when
+    the name runs off the end, points past the end, or uses a reserved label
+    type. Pointers are bounds-checked, never followed."""
+    for _ in range(128):
+        if off >= len(msg):
+            raise ValueError("name runs past the end")
+        length = msg[off]
+        if length == 0:
+            return off + 1
+        if length & 0xC0 == 0xC0:
+            if off + 2 > len(msg) or (((length & 0x3F) << 8) | msg[off + 1]) >= len(msg):
+                raise ValueError("pointer runs past the end")
+            return off + 2
+        if length & 0xC0:
+            raise ValueError("reserved label type")
+        off += 1 + length
+    raise ValueError("too many labels")
+
+
+def _encode_name(name):
+    """Wire-format name, or None for a name the probe cannot send as ASCII."""
+    try:
+        return b"".join(bytes([len(label)]) + label.encode("ascii") for label in name.split(".")) + b"\0"
+    except (UnicodeEncodeError, ValueError):
+        return None
+
+
+def parse_dns_reply(msg, tid, qname=None):
+    """Strictly parse a DNS reply to our A query. Returns (verdict, rcode,
+    a_records): 'ok', 'malformed', or 'other' (not a reply to our query: a
+    different ID or question, which the caller ignores). Malformed means what a
+    strict parser such as dnsmasq's or dig's rejects: records that run past the
+    end, bytes left over after the counted records, or an OPT record outside
+    the additional section. VMware's NAT DNS answers an EDNS query with
+    ANCOUNT=1, an OPT record in the answer section, and the real A record as
+    16 trailing bytes (captured 2026-12-17). a_records counts well-formed IN A
+    records in the answer section."""
+    if len(msg) < 12:
+        return "malformed", None, 0
+    rid, flags, qd, an, ns, ar = struct.unpack(">HHHHHH", msg[:12])
+    if rid != tid or not flags & 0x8000:
+        return "other", None, 0
+    rcode = flags & 0x000F
+    try:
+        off = 12
+        if qname is not None:
+            end = off + len(qname) + 4
+            if qd != 1 or msg[off:end].lower() != qname.lower() + struct.pack(">HH", 1, 1):
+                return "other", None, 0
+        for _ in range(qd):
+            off = _skip_dns_name(msg, off) + 4
+        opts = a_records = 0
+        for index in range(an + ns + ar):
+            off = _skip_dns_name(msg, off)
+            if off + 10 > len(msg):
+                return "malformed", rcode, 0
+            rtype, rclass, _, rdlen = struct.unpack(">HHIH", msg[off:off + 10])
+            off += 10 + rdlen
+            if off > len(msg):
+                return "malformed", rcode, 0
+            if rtype == 41:
+                opts += 1
+                if index < an + ns or opts > 1:
+                    return "malformed", rcode, 0
+            elif rtype == 1 and index < an:
+                if rdlen != 4:
+                    return "malformed", rcode, 0
+                a_records += rclass == 1
+    except ValueError:
+        return "malformed", rcode, 0
+    if off != len(msg):
+        return "malformed", rcode, 0
+    return "ok", rcode, a_records
+
+
+def probe_dns(server, names, deadline, attempts=1):
+    """Ask server for each name's A record over UDP with an EDNS OPT record,
+    the way dnsmasq forwards, until one gives a verdict. 'ok' means a clean
+    reply holding an address (a usable upstream for dnsmasq); 'malformed'
+    means a reply a strict parser rejects; 'no answer' covers timeouts,
+    refusals, and clean replies without an address (NXDOMAIN, NODATA,
+    truncation, an error code), none of which say anything about EDNS."""
+    host, port = _split_server(server)
+    for name in names:
+        qname = _encode_name(name)
+        if qname is None:
+            continue
+        for _ in range(attempts):
+            verdict = _probe_once(host, port, qname, deadline)
+            if verdict in ("ok", "malformed", "negative"):
+                break
+        if verdict in ("ok", "malformed"):
+            return verdict
+        if verdict == "timeout" or time.monotonic() >= deadline:
+            return "no answer"
+    return "no answer"
+
+
+def _probe_once(host, port, qname, deadline):
+    tid = int.from_bytes(os.urandom(2), "big")
+    query = (struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 1) + qname + struct.pack(">HH", 1, 1)
+             + b"\0" + struct.pack(">HHIH", 41, PROBE_EDNS_SIZE, 0, 0))
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    stop = min(deadline, time.monotonic() + PROBE_TIMEOUT_S)
+    try:
+        s.connect((host, port))
+        s.send(query)
+        while True:
+            left = stop - time.monotonic()
+            if left <= 0:
+                return "timeout"
+            s.settimeout(left)
+            verdict, rcode, a_records = parse_dns_reply(s.recv(4096), tid, qname)
+            if verdict == "malformed":
+                return "malformed"
+            if verdict == "ok":
+                return "ok" if rcode == 0 and a_records else "negative"
+    except OSError:
+        return "timeout"
+    finally:
+        s.close()
+
+
+def choose_upstreams(cfg, uplinks, prior=None):
+    """Decide where dnsmasq forwards. Returns a dict with the state's keys:
+    upstreams (dnsmasq's servers), network_dns (the network's own servers,
+    resolved's last fallback), upstream_note (why), upstream_auto (False when
+    the config's upstream line decided), and coupled (False when no server
+    gives dnsmasq a clean answer, so resolved must bypass it).
+
+    The config's upstream line wins. Else use the network's DNS servers that
+    answer an EDNS query cleanly. If they all return malformed replies, use the
+    public resolvers when one answers cleanly. If none does, dnsmasq would only
+    pass the malformed replies on, and resolved reads those as "no address"
+    without trying another server (verified 2026-12-17), so route the
+    allowlisted names straight to the network's DNS (resolved copes with the
+    malformed EDNS reply itself) and fall back to sampling. When nothing
+    answers at all, keep the last automatic choice made for the same network,
+    so a dropped probe never flips a working setup."""
+    network = network_dns(uplinks)
+
+    def result(upstreams, note, auto=True, coupled=True):
+        return {"upstreams": list(upstreams), "network_dns": network,
+                "upstream_note": note, "upstream_auto": auto, "coupled": coupled}
+
+    if cfg.upstream:
+        return result(cfg.upstream, "set by the upstream line in the config", auto=False)
+    if not network:
+        return result([], "no network DNS server found")
+    names = [n for n, _ in cfg.domains][:PROBE_MAX_NAMES] or ["example.com"]
+    deadline = time.monotonic() + PROBE_BUDGET_S
+    probed = network[:PROBE_MAX_SERVERS]
+    verdicts = {s: probe_dns(s, names, deadline) for s in probed}
+    clean = [s for s in probed if verdicts[s] == "ok"]
+    malformed = [s for s in probed if verdicts[s] == "malformed"]
+    if clean:
+        skipped = [s for s in network if s not in clean]
+        return result(clean, "the network's DNS" if not skipped else
+                      f"the network's DNS, skipping {', '.join(skipped)}, which did not answer cleanly")
+    if not malformed:
+        if (prior and prior.get("upstream_auto") and prior.get("network_dns") == network
+                and prior.get("upstreams")):
+            return result(prior["upstreams"], prior.get("upstream_note") or "kept from the last check",
+                          coupled=prior.get("coupled", True) is not False)
+        return result(network, "the network's DNS (it did not answer the EDNS check)")
+    public = [s for s in PUBLIC_DNS if s not in network]
+    deadline = time.monotonic() + PROBE_BUDGET_S
+    # Two tries per server. When one answers cleanly, keep every public server
+    # that didn't answer malformed: dnsmasq skips a dead server on its own, and
+    # a single lost packet must not switch modes.
+    pv = {s: probe_dns(s, names, deadline, attempts=2) for s in public}
+    if any(v == "ok" for v in pv.values()):
+        return result([s for s in public if pv[s] != "malformed"],
+                      f"public DNS, because {', '.join(malformed)} returned malformed "
+                      "replies to EDNS queries")
+    return result(network, f"none: {', '.join(malformed)} returned malformed replies to EDNS "
+                           "queries and public DNS did not answer, so allowlisted names resolve "
+                           "through the network's DNS directly and new addresses depend on the "
+                           "sampling refresh",
+                  coupled=False)
 
 
 def dnsmasq_conf(cfg):
@@ -403,11 +602,20 @@ def upstream_conf(servers):
     return "".join(f"server={s.replace(':', '#')}\n" for s in servers) or "# no upstream servers found\n"
 
 
-def resolved_dropin(cfg, servers):
+def resolved_dropin(cfg, choice):
     """Route only the allowlisted names to dnsmasq; list the upstreams after it
     so resolved fails over when dnsmasq is down (verified: 0.01 s failover on
-    a refused connection, 10 s failure with no second server)."""
-    dns = " ".join([f"{LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}"] + list(servers))
+    a refused connection, 10 s failure with no second server). The network's
+    own DNS servers always come last. That failover covers a dnsmasq that is
+    down, not one that answers badly, so when no upstream gives dnsmasq clean
+    answers (choice['coupled'] False) the names go to the network's DNS
+    directly and dnsmasq is left out."""
+    servers, network = choice["upstreams"], choice["network_dns"]
+    if choice.get("coupled", True):
+        dns = " ".join([f"{LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}"] + list(servers)
+                       + [s for s in network if s not in servers])
+    else:
+        dns = " ".join(network)
     domains = " ".join(f"~{name}" for name in sorted({n for n, _ in cfg.domains}))
     return ("# generated by restrict-egress; removed by 'restrict-egress off'\n"
             "[Resolve]\n"
@@ -463,11 +671,20 @@ def resolved_restart():
                 break
 
 
-def apply_local_resolver(cfg, uplinks, first_enable=False):
-    """Write/refresh the coupled-resolver artifacts idempotently. Returns the
-    upstream list in use. Only a changed drop-in restarts resolved; only a
-    changed dnsmasq config restarts dnsmasq; a changed upstream file is a HUP."""
-    servers = discover_upstreams(cfg, uplinks)
+def choice_changed(prior, choice):
+    return not prior or any(prior.get(k) != choice[k] for k in choice)
+
+
+def apply_local_resolver(cfg, choice, first_enable=False, prior=None):
+    """Write/refresh the coupled-resolver artifacts idempotently, for an
+    upstream choice the caller made with choose_upstreams (before replacing
+    the table, so the old dnsmasq never answers into new sets during the
+    probes). Only a changed drop-in restarts resolved; only a changed dnsmasq
+    config restarts dnsmasq; a changed upstream file is a HUP."""
+    servers = choice["upstreams"]
+    if choice_changed(prior, choice):
+        log(f"coupled resolver upstream: {', '.join(servers) or 'none'} ({choice['upstream_note']})",
+            error=not choice["coupled"])
     os.makedirs(RESOLVER_DIR, mode=0o755, exist_ok=True)
     conf_text = dnsmasq_conf(cfg)
     conf_changed = _read_or_none(DNSMASQ_CONF) != conf_text
@@ -498,13 +715,12 @@ def apply_local_resolver(cfg, uplinks, first_enable=False):
             time.sleep(0.25)
     elif up_changed:
         systemctl_async("reload", "restrict-egress-dns.service")
-    dropin_text = resolved_dropin(cfg, servers)
+    dropin_text = resolved_dropin(cfg, choice)
     if _read_or_none(RESOLVED_DROPIN) != dropin_text:
         write_file(RESOLVED_DROPIN, dropin_text, 0o644)
         resolved_restart()
-    elif dns_active():
+    elif dns_active() and choice["coupled"]:
         heal_resolved_current()
-    return servers
 
 
 def heal_resolved_current():
@@ -809,6 +1025,26 @@ def _valid_ip(text):
         return False
 
 
+def _valid_server(text):
+    """An IP, or IP:PORT as resolved spells a DNS server on another port."""
+    if not isinstance(text, str):
+        return False
+    host, sep, port = text.partition(":")
+    if sep and not (port.isascii() and port.isdigit() and len(port) <= 5 and 1 <= int(port) <= 65535):
+        return False
+    return _valid_ip(host)
+
+
+def _sanitize_servers(value):
+    return [s for s in value if _valid_server(s)][:16] if isinstance(value, list) else []
+
+
+def _sanitize_note(value):
+    if not isinstance(value, str):
+        return ""
+    return "".join(c for c in value[:300] if c.isprintable())
+
+
 def _sanitize_resolved(value):
     """Keep only well-formed provenance records; drop anything malformed so a
     corrupted or tampered list degrades to 'provenance unavailable', never to a
@@ -861,20 +1097,27 @@ def read_state():
         if len(raw) > STATE_MAX_BYTES:
             return None
         data = json.loads(raw.decode("utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None
+    except (OSError, ValueError, RecursionError):  # ValueError covers JSONDecodeError and
+        return None                                 # int literals past Python's digit limit
     if (isinstance(data, dict) and data.get("owner") == "restrict-egress"
             and isinstance(data.get("config_path"), str)
             and "\x00" not in data["config_path"]
             and isinstance(data.get("uplinks"), list)):
         data["resolved"] = _sanitize_resolved(data.get("resolved"))
         data["cidrs"] = _sanitize_cidrs(data.get("cidrs"))
+        data["upstreams"] = _sanitize_servers(data.get("upstreams"))
+        data["network_dns"] = _sanitize_servers(data.get("network_dns"))
+        data["upstream_note"] = _sanitize_note(data.get("upstream_note"))
+        data["upstream_auto"] = data.get("upstream_auto") is True
+        data["coupled"] = data.get("coupled") is not False
         return data
     return None  # malformed state is treated as absent (fail toward reload)
 
 
 def write_state(conf_path, conf_sha, no_allowlist, uplinks, refresh_s, resolved, cidrs,
-                resolver="sampling", upstreams=()):
+                resolver="sampling", choice=None):
+    """choice: choose_upstreams's dict for the coupled resolver, or None."""
+    choice = choice or {}
     os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
     data = {
         "owner": "restrict-egress",
@@ -887,7 +1130,11 @@ def write_state(conf_path, conf_sha, no_allowlist, uplinks, refresh_s, resolved,
         "resolved": resolved,
         "cidrs": cidrs,
         "resolver": resolver if resolver in ("local", "sampling") else "sampling",
-        "upstreams": [s for s in upstreams if _valid_ip(s)],
+        "upstreams": _sanitize_servers(list(choice.get("upstreams", []))),
+        "network_dns": _sanitize_servers(list(choice.get("network_dns", []))),
+        "upstream_note": _sanitize_note(choice.get("upstream_note", "")),
+        "upstream_auto": choice.get("upstream_auto") is True,
+        "coupled": choice.get("coupled") is not False,
     }
     fd, tmp = tempfile.mkstemp(dir=STATE_DIR)
     with os.fdopen(fd, "w") as f:
@@ -1075,6 +1322,19 @@ def require_environment():
 
 # ----------------------------------------------------------------- reload ----
 
+def renew_elements(elements):
+    """Add (or renew) (ip, port) elements in the live allow set. destroy+add
+    in one batch guarantees the timeout is renewed; a plain re-add of a live
+    element is not specified to renew it."""
+    if not elements:
+        return
+    batch = []
+    for ip, port in sorted(elements):
+        batch.append(f"destroy element {TABLE} {SET_NAME} {{ {ip} . {port} }}")
+        batch.append(f"add element {TABLE} {SET_NAME} {{ {ip} . {port} }}")
+    run(["nft", "-f", "-"], input_text="\n".join(batch) + "\n")
+
+
 def do_reload(conf_path, no_allowlist):
     """Regenerate and apply the full ruleset from the current config.
     Caller holds the lock. Fail-safe: a broken config never widens the
@@ -1105,26 +1365,55 @@ def do_reload(conf_path, no_allowlist):
                     (prior or {}).get("refresh_s") or DEFAULT_REFRESH_S, [], [])
         return False
     dns_ports = cfg.domain_ports if mode == "local" else []
-    if not table_exists():
-        # Deny is in place while resolution runs; a slow resolver never
-        # leaves the boot path unprotected.
-        nft_apply(generate_ruleset(cfg, uplinks, set(), dns_ports=dns_ports))
+    if prior:
+        # Mark the recorded state incomplete until this reload commits: an
+        # empty config hash makes the next refresh do a full reload, so a
+        # reload interrupted after it replaces the table (a timeout, a failed
+        # lookup pass) cannot leave a ruleset that disagrees with the state.
+        write_state(prior["config_path"], "", bool(prior.get("no_allowlist")), prior["uplinks"],
+                    prior.get("refresh_s") or DEFAULT_REFRESH_S, prior.get("resolved", []),
+                    prior.get("cidrs", []), resolver=prior.get("resolver", "sampling"), choice=prior)
+    prior_uplinks = (prior or {}).get("uplinks") or []
+    if not table_exists() or not chain_enforcing() or not prior or prior_uplinks != uplinks:
+        # Deny is in place before the DNS probes and resolution run, so a slow
+        # resolver never leaves the boot path or a moved uplink unprotected.
+        # It covers the old uplinks as well as the current ones, so an
+        # interrupted reload fails closed even if the route moves back. No
+        # default route at all means every interface stays restricted.
+        provisional = sorted(set(uplinks) | set(prior_uplinks)) if uplinks else []
+        nft_apply(generate_ruleset(cfg, provisional, set(), dns_ports=dns_ports))
+    # Probe the DNS servers before the final table goes in: the running
+    # dnsmasq still has the old config, and anything it answers after the new
+    # sets exist lands in them.
+    choice = choose_upstreams(cfg, uplinks, prior) if mode == "local" else None
     elements, failed, provenance = resolve_domains(cfg.domains)
-    if failed:
-        log(f"could not resolve: {', '.join(failed)} (will retry on next refresh)", error=True)
     nft_apply(generate_ruleset(cfg, uplinks, elements, dns_ports=dns_ports))
     # The table (and the coupled sets) exist before the resolver is (re)started,
     # so dnsmasq never answers into a missing set.
-    upstreams = []
     if mode == "local":
-        upstreams = apply_local_resolver(cfg, uplinks, first_enable=not local_resolver_installed())
+        apply_local_resolver(cfg, choice, first_enable=not local_resolver_installed(), prior=prior)
+        if choice_changed(prior, choice) and choice["upstreams"]:
+            # Skipped with no upstream at all (early boot, before the network
+            # is up): nothing new to resolve through, and the boot unit's
+            # timeout is short. The lookups above went through the previous
+            # resolver path, which
+            # may be the one that just stopped working (public DNS newly
+            # blocked, say). Look the names up again through the new path and
+            # add what it finds, so the allow set is not left empty until the
+            # next refresh.
+            more, failed, more_prov = resolve_domains(cfg.domains)
+            renew_elements(more)
+            elements |= more
+            provenance += more_prov
     elif local_resolver_installed():
         remove_local_resolver()
+    if failed:
+        log(f"could not resolve: {', '.join(failed)} (will retry on next refresh)", error=True)
     # Full reload replaces the whole table, so provenance is replaced, not
     # merged: only what we just resolved is live.
     write_state(conf_path, conf_sha, no_allowlist, uplinks, cfg.refresh_s,
                 resolved_records(provenance, cfg.timeout_s, time.time()), cidr_records(cfg),
-                resolver=mode, upstreams=upstreams)
+                resolver=mode, choice=choice)
     if os.path.exists(UNIT_TIMER) and (not prior or prior.get("refresh_s") != cfg.refresh_s):
         write_file(UNIT_TIMER, unit_timer(cfg.refresh_s), 0o644)
         run(["systemctl", "daemon-reload"], check=False)
@@ -1132,7 +1421,7 @@ def do_reload(conf_path, no_allowlist):
     log(f"ruleset loaded: uplinks={','.join(uplinks) or 'NONE(fail-closed)'} "
         f"allowed={len(elements)} resolved + {len(cfg.cidrs)} static, "
         f"dns={'open' if cfg.dns_open else 'closed'}, resolver={mode}"
-        + (f" (upstream {', '.join(upstreams) or 'none found'})" if mode == "local" else ""))
+        + (f" (upstream {', '.join(choice['upstreams']) or 'none found'})" if mode == "local" else ""))
     return True
 
 
@@ -1180,7 +1469,7 @@ def cmd_refresh(args):
             log(f"refresh: config unusable ({e}); keeping current state", error=True)
             sys.exit(1)
         mode = state.get("resolver", "sampling")
-        upstreams = state.get("upstreams", [])
+        choice = None
         try:
             wanted_mode = resolver_mode(cfg)
         except ConfigError as e:
@@ -1190,28 +1479,30 @@ def cmd_refresh(args):
             log("refresh: resolver mode or coupled sets out of step with the config; reloading ruleset")
             sys.exit(0 if do_reload(conf_path, no_allowlist) else 1)
         if mode == "local":
-            # DHCP may have handed out new DNS servers; keep dnsmasq's upstream
-            # file and resolved's fallback list current (no-op when unchanged).
-            upstreams = apply_local_resolver(cfg, state.get("uplinks", []))
+            # DHCP may have handed out new DNS servers, or the network's DNS may
+            # have started or stopped mangling EDNS; keep dnsmasq's upstream file
+            # and resolved's fallback list current (no-op when unchanged).
+            choice = choose_upstreams(cfg, state.get("uplinks", []), state)
+            apply_local_resolver(cfg, choice, prior=state)
         elements, failed, provenance = resolve_domains(cfg.domains)
         if failed:
             log(f"could not resolve: {', '.join(failed)}", error=True)
         if elements:
-            # destroy+add in one batch guarantees the timeout is renewed;
-            # a plain re-add of a live element is not specified to renew it.
-            batch = []
-            for ip, port in sorted(elements):
-                batch.append(f"destroy element {TABLE} {SET_NAME} {{ {ip} . {port} }}")
-                batch.append(f"add element {TABLE} {SET_NAME} {{ {ip} . {port} }}")
-            run(["nft", "-f", "-"], input_text="\n".join(batch) + "\n")
+            renew_elements(elements)
             # Merge (not replace): rotated-out IPs stay live until their nft
             # timeout, so their attribution must persist alongside this tick's.
             merged = merge_resolved((state or {}).get("resolved", []),
                                     provenance, cfg.timeout_s, time.time())
             write_state(conf_path, conf_sha, no_allowlist,
                         (state or {}).get("uplinks", []), cfg.refresh_s, merged, cidr_records(cfg),
-                        resolver=mode, upstreams=upstreams)
+                        resolver=mode, choice=choice)
             log(f"refreshed {len(elements)} allowlist elements")
+        elif choice is not None and choice_changed(state, choice):
+            # Nothing resolved this tick, but the upstream choice moved: record
+            # it so status reports the servers dnsmasq is actually using.
+            write_state(conf_path, conf_sha, no_allowlist, state.get("uplinks", []), cfg.refresh_s,
+                        state.get("resolved", []), cidr_records(cfg),
+                        resolver=mode, choice=choice)
 
 
 # --------------------------------------------------------------- on / off ----
@@ -1293,10 +1584,20 @@ def cmd_on(args):
     if started.returncode != 0:
         log("warning: boot service failed to start; check 'systemctl status "
             "restrict-egress' before relying on reboot persistence", error=True)
-    if mode == "local" and not wait_local_resolver():
-        log("warning: coupled resolver (restrict-egress-dns) is not active yet; check "
-            "'systemctl status restrict-egress-dns'. Until it runs, domain entries use "
-            "sampling only", error=True)
+    if mode == "local":
+        if not (read_state() or {}).get("coupled", True):
+            log("warning: no DNS server gives the coupled resolver clean answers, so new "
+                "addresses for domain entries depend on sampling; see 'restrict-egress status'", error=True)
+        elif not wait_local_resolver():
+            log("warning: coupled resolver (restrict-egress-dns) is not active yet; check "
+                "'systemctl status restrict-egress-dns'. Until it runs, domain entries use "
+                "sampling only", error=True)
+        else:
+            # The reload resolved the names before dnsmasq was in the path, so
+            # look them up once more through it (past resolved's cache) to fill
+            # the coupled sets now rather than at the first timer tick.
+            resolvectl("flush-caches")
+            resolve_domains(cfg.domains)
     log("egress lockdown active and persistent; verify with: restrict-egress status")
 
 
@@ -1475,18 +1776,35 @@ def cmd_status(args):
     resolver = (state or {}).get("resolver", "sampling")
     dns_elems = set()
     if resolver == "local":
-        dns_elems = live_dns_elements() if live else set()
+        dns_sets = _live_dns_sets() if live else {}
+        dns_elems = {(ip, port) for port, ips in dns_sets.items() for ip in ips}
         dns_active = unit_ok("restrict-egress-dns.service", "is-active") == "active"
         checks.append(("coupled resolver running (dnsmasq)", dns_active,
                        "see systemctl status restrict-egress-dns"))
-        routed = os.path.exists(RESOLVED_DROPIN) and resolved_routes_locally()
-        current = resolved_global_current()
-        coupled_now = routed and (current is None or current == f"{LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}")
-        checks.append(("resolved routes allowlisted names to it", coupled_now,
-                       f"resolved is using {current}; the next refresh re-couples it" if routed and not coupled_now
-                       else "drop-in missing or resolved not reloaded; wait for refresh"))
-        checks.append(("coupled allow sets present", bool(live_dns_set_ports()) if live else False,
+        if not state.get("coupled", True):
+            # The upstream choice found no server that gives dnsmasq clean
+            # answers, so resolved bypasses it on purpose. Stale elements may
+            # still fill the sets, so report this directly.
+            checks.append(("coupled resolver has a DNS server that answers cleanly", False,
+                           state.get("upstream_note") or "see 'restrict-egress diagnose'"))
+        else:
+            routed = os.path.exists(RESOLVED_DROPIN) and resolved_routes_locally()
+            current = resolved_global_current()
+            coupled_now = routed and (current is None or current == f"{LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}")
+            checks.append(("resolved routes allowlisted names to it", coupled_now,
+                           f"resolved is using {current}; the next refresh re-couples it" if routed and not coupled_now
+                           else "drop-in missing or resolved not reloaded; wait for refresh"))
+        checks.append(("coupled allow sets present", bool(dns_sets),
                        "will self-heal on next refresh"))
+        # Every refresh looks the names up through the system resolver, so a
+        # working coupled resolver keeps each set filled. An empty one means
+        # lookups are not putting addresses in it (on VMware NAT, before 0.11.0,
+        # dnsmasq got malformed replies), and only sampled IPs get through.
+        empty = [f"{DNS_SET_PREFIX}{port}" for port in sorted(dns_sets) if not dns_sets[port]]
+        if dns_sets:
+            checks.append(("coupled allow sets filled by lookups", not empty,
+                           f"{', '.join(empty)} empty: lookups are not reaching the sets, "
+                           "so new addresses depend on the sampling refresh. Run 'restrict-egress diagnose'"))
 
     all_ok = all(ok for _, ok, _ in checks)
     if not installed and not live:
@@ -1505,8 +1823,16 @@ def cmd_status(args):
     if state and (state.get("resolved") or state.get("cidrs") or resolver == "local"):
         if resolver == "local":
             ups = ", ".join(state.get("upstreams") or []) or "none found"
-            print(f"resolver: coupled (dnsmasq on {LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}, upstream {ups}); "
-                  "sampling refresh as backstop")
+            if state.get("coupled", True):
+                print(f"resolver: coupled (dnsmasq on {LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}, upstream {ups}); "
+                      "sampling refresh as backstop")
+            else:
+                print("resolver: coupled mode on hold (allowlisted names resolve through the network's "
+                      "DNS directly); new addresses depend on sampling until a refresh finds a clean DNS server")
+            if state.get("upstream_note"):
+                print(f"  upstream choice: {state['upstream_note']}")
+            if state.get("network_dns"):
+                print(f"  network DNS (resolved's last fallback): {', '.join(state['network_dns'])}")
         else:
             print("resolver: sampling (periodic re-resolution only)")
     print_allowed(live, live_elems, state)
@@ -1569,10 +1895,15 @@ def cmd_diagnose(args):
                      if l.startswith("Global:")), "Global: (none)")
         print(f"  coupled resolver: dnsmasq unit {dns_active}; upstream file: "
               f"{(_read_or_none(UPSTREAM_FILE) or '').strip().replace(chr(10), ' ') or 'missing'}")
+        if state.get("upstream_note"):
+            print(f"  upstream choice: {state['upstream_note']}")
         current = resolved_global_current()
+        bypassed = not state.get("coupled", True)
         print(f"  resolved routing: {glob.strip()}; current server: {current or 'none yet'}"
-              + ("" if f"{LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}" in glob else "  <-- dnsmasq NOT in the global scope")
-              + ("" if not current or current == f"{LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}"
+              + ("  (dnsmasq left out on purpose: no clean DNS server)" if bypassed
+                 else "" if f"{LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}" in glob
+                 else "  <-- dnsmasq NOT in the global scope")
+              + ("" if bypassed or not current or current == f"{LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}"
                  else "  <-- lookups are bypassing dnsmasq right now (a refresh re-couples)"))
     cfg_domains = []
     try:
@@ -1593,6 +1924,21 @@ def cmd_diagnose(args):
         print("  nothing to probe: no domain entries in the config and no target given")
         sys.exit(2)
     problems = 0
+    if mode == "local":
+        probe_names = [n for n, _ in targets][:PROBE_MAX_NAMES]
+        for server in network_dns(detect_uplinks())[:PROBE_MAX_SERVERS]:
+            verdict = probe_dns(server, probe_names, time.monotonic() + PROBE_BUDGET_S)
+            print(f"  network DNS {server}: " + {
+                "ok": "answers EDNS queries cleanly",
+                "malformed": "returns MALFORMED replies to EDNS queries (dnsmasq cannot use it)",
+            }.get(verdict, "did not answer the EDNS check"))
+        # Lookups below must reach dnsmasq to test the coupling, not resolved's cache.
+        resolvectl("flush-caches")
+        if not state.get("coupled", True):
+            # Stale coupled entries can keep connections working for a while,
+            # so a bypass is a problem whatever the probes below show.
+            print(f"  [!!] coupled resolver on hold: {state.get('upstream_note') or 'no clean DNS server'}")
+            problems += 1
     for name, port in targets:
         print(f"\n  {name}:{port}")
         t0 = time.monotonic()
@@ -1614,6 +1960,16 @@ def cmd_diagnose(args):
         # inserts each answer as it hands it out, so a snapshot taken earlier
         # misses the very IP we just asked for and reports it as not allowed.
         live_elems = (live_set_elements() | live_dns_elements()) if live else set()
+        configured = any(name == d or name.endswith("." + d) for d, _ in cfg_domains)
+        if mode == "local" and live and configured:
+            filled = _live_dns_sets().get(port)
+            if filled is not None and not filled:
+                why = ("the coupled resolver is on hold for want of a clean DNS server"
+                       if not state.get("coupled", True)
+                       else "dnsmasq got no usable answer from its upstream")
+                print(f"    [!!] the lookup left {DNS_SET_PREFIX}{port} empty: {why}, so new addresses "
+                      "depend on the sampling refresh. See the upstream and network DNS lines above.")
+                problems += 1
         for ip in ips:
             member = (ip, port) in live_elems
             verdict, secs = _connect_probe(ip, port)
@@ -1623,12 +1979,16 @@ def cmd_diagnose(args):
                 continue
             problems += 1
             if verdict == "dropped" and not member and live:
-                configured = any(name == d or name.endswith("." + d) for d, _ in cfg_domains)
                 if not configured:
                     print("         -> the lockdown dropped it, as configured: this name is not in the allowlist.")
                 else:
                     print("         -> the lockdown dropped it: this IP is not in the allow sets. "
-                          + ("The coupled resolver should have inserted it; check its unit and the resolved routing above."
+                          + (("The coupled resolver is on hold, and the sampling refresh had not drawn this IP yet."
+                              if (name, port) in cfg_domains else
+                              "The coupled resolver is on hold, and sampling covers only the exact names "
+                              "and ports in the config, so this one waits for coupling to resume.")
+                             if mode == "local" and not state.get("coupled", True) else
+                             "The coupled resolver should have inserted it; check its unit and the resolved routing above."
                              if mode == "local" else
                              "Sampling mode had not drawn this IP yet; run 'restrict-egress refresh' or enable the coupled resolver."))
             elif verdict == "dropped":
@@ -1678,15 +2038,17 @@ def dry_run(args, container=False):
             sys.exit(f"error: {e}")
         if mode == "local":
             dns_ports = cfg.domain_ports
+            choice = choose_upstreams(cfg, uplinks, read_state())
             print(f"# resolver: coupled (dnsmasq on {LOCAL_DNS_ADDR}:{LOCAL_DNS_PORT}; "
-                  f"upstream {', '.join(discover_upstreams(cfg, uplinks)) or 'none found'})")
+                  f"upstream {', '.join(choice['upstreams']) or 'none found'}: {choice['upstream_note']})")
         else:
             why = resolver_prereqs() if cfg.resolver == "auto" and cfg.domains else cfg.resolver
             print(f"# resolver: sampling ({why})")
     sys.stdout.write(generate_ruleset(cfg, uplinks, elements, restrict_all=container, dns_ports=dns_ports))
     if dns_ports:
         sys.stdout.write("\n# " + DNSMASQ_CONF + "\n" + dnsmasq_conf(cfg))
-        sys.stdout.write("\n# " + RESOLVED_DROPIN + "\n" + resolved_dropin(cfg, discover_upstreams(cfg, uplinks)))
+        sys.stdout.write("\n# " + UPSTREAM_FILE + "\n" + upstream_conf(choice["upstreams"]))
+        sys.stdout.write("\n# " + RESOLVED_DROPIN + "\n" + resolved_dropin(cfg, choice))
 
 
 # ------------------------------------------------------------------- main ----
@@ -1717,7 +2079,10 @@ def main():
                "resolver = auto|local|sampling, upstream = <ip> [<ip>...]). "
                "With resolver = auto (default), domain entries are coupled to DNS wherever "
                "dnsmasq and systemd-resolved exist: a local dnsmasq inserts each answered "
-               "IP into the allow set before the client sees it. "
+               "IP into the allow set before the client sees it. dnsmasq forwards to "
+               "the network's DNS, or to public DNS when the network's DNS returns "
+               "malformed replies to EDNS queries; an upstream line overrides that "
+               "choice, and the network's DNS stays resolved's last fallback either way. "
                "In a container (no systemd), use 'apply' instead of 'on' and run "
                "the container with --cap-add=NET_ADMIN.",
     )
